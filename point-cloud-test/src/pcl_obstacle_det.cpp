@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
 #include <stdexcept>
@@ -10,6 +11,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -206,8 +208,8 @@ namespace point_cloud_test
       ellipsoid_markers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
           "/ellipsoids/markers",
           rclcpp::QoS(10));
-      cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
-          "/output_cloud", rclcpp::SensorDataQoS());
+      voxel_markers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+          "/output_voxels", rclcpp::QoS(1));
       global_cylinders_sub_ = create_subscription<pcl_cstm_msg::msg::TrackedCylinderArray>(
           "/global/cylinders",
           rclcpp::SensorDataQoS(),
@@ -265,6 +267,62 @@ namespace point_cloud_test
       latest_global_cylinders_ = msg;
     }
 
+
+    void publish_voxel_markers(
+        const pcl::PointCloud<pcl::PointXYZ> &cloud,
+        const rclcpp::Time &stamp)
+    {
+      const double cell_size = voxel_size;
+      std::vector<std::array<double, 3>> cells;
+      cells.reserve(cloud.size());
+
+      // VoxelGrid gives us centroids. Draw each occupied grid cell at its
+      // geometric center so adjacent cubes line up, including at negative coordinates.
+      for (const auto &point : cloud.points)
+      {
+        if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z))
+        {
+          cells.push_back({
+              std::floor(point.x / cell_size),
+              std::floor(point.y / cell_size),
+              std::floor(point.z / cell_size)});
+        }
+      }
+      std::sort(cells.begin(), cells.end());
+      cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+
+      using Marker = visualization_msgs::msg::Marker;
+      Marker voxels;
+      voxels.header.stamp = stamp;
+      voxels.header.frame_id = output_frame_;
+      voxels.ns = "pcl_obstacle_voxels";
+      voxels.id = 0;
+      voxels.type = Marker::CUBE_LIST;
+      // Reusing the marker ID replaces the entire list on each update.
+      voxels.action = cells.empty() ? Marker::DELETE : Marker::ADD;
+      voxels.pose.orientation.w = 1.0;
+      voxels.scale.x = cell_size;
+      voxels.scale.y = cell_size;
+      voxels.scale.z = cell_size;
+      voxels.color.r = 0.15f;
+      voxels.color.g = 0.70f;
+      voxels.color.b = 1.0f;
+      voxels.color.a = 0.75f;
+      voxels.points.reserve(cells.size());
+
+      for (const auto &cell : cells)
+      {
+        geometry_msgs::msg::Point center;
+        center.x = (cell[0] + 0.5) * cell_size;
+        center.y = (cell[1] + 0.5) * cell_size;
+        center.z = (cell[2] + 0.5) * cell_size;
+        voxels.points.push_back(center);
+      }
+
+      visualization_msgs::msg::MarkerArray markers;
+      markers.markers.push_back(std::move(voxels));
+      voxel_markers_pub_->publish(markers);
+    }
 
     void append_global_cylinder_ellipsoids(
       std::vector<pcl_cstm_msg::msg::AxisAlignedElipsoid> &ellipsoids
@@ -613,12 +671,7 @@ namespace point_cloud_test
           1000.0;
       // RCLCPP_INFO(get_logger(), "Total Time Ground Removal: %lf ms", time_ransac_ms);
 
-      sensor_msgs::msg::PointCloud2 output_msg;
-      pcl::toROSMsg(*non_ground, output_msg);
-      output_msg.header.stamp = current_time;
-      output_msg.header.frame_id = output_frame_;
-
-      cloud_pub_->publish(output_msg);
+      publish_voxel_markers(*non_ground, current_time);
 
       /* TODO: Lanjut Bikin AxisAlignedElipsoid disini*/
       auto time_cluster_start = std::chrono::high_resolution_clock::now();
@@ -758,7 +811,7 @@ namespace point_cloud_test
     std::shared_ptr<SynchronizerPCLAndOdometry> sync_PCL_Odometry_;
 
     /* Publishers */
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr voxel_markers_pub_;
     rclcpp::Publisher<pcl_cstm_msg::msg::PointCloudArray>::SharedPtr cluster_pub_;
     rclcpp::Publisher<pcl_cstm_msg::msg::VCylindersFit>::SharedPtr cylinder_pub_;
     rclcpp::Publisher<pcl_cstm_msg::msg::TrackedCylinderArray>::SharedPtr global_cylinder_pub_;
