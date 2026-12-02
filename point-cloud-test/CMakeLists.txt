@@ -19,6 +19,8 @@ find_package(message_filters REQUIRED)
 find_package(pcl_cstm_msg REQUIRED)
 find_package(zed_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 
 find_package(PCL 1.12 REQUIRED)
 find_package(VTK REQUIRED)
@@ -39,7 +41,7 @@ target_include_directories(pcl_proc PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_link_libraries(pcl_proc ${PCL_LIBRARIES} ${VTK_LIBRARIES})
-ament_target_dependencies(pcl_proc rclcpp pcl_cstm_msg zed_msgs)
+ament_target_dependencies(pcl_proc rclcpp pcl_cstm_msg zed_msgs tf2 tf2_ros)
 
 if (VTK_VERSION VERSION_GREATER_EQUAL "8.90.0")
   vtk_module_autoinit(
@@ -84,6 +86,8 @@ ament_target_dependencies(zed_pcl_proc_node
   pcl_cstm_msg
   zed_msgs
   visualization_msgs
+  tf2
+  tf2_ros
 )
 
 # pcl_norm_vis
@@ -104,6 +108,8 @@ ament_target_dependencies(pcl_norm_vis
   pcl_cstm_msg
   zed_msgs
   visualization_msgs
+  tf2
+  tf2_ros
 )
 
 # bb_pcl_proc_node
@@ -124,6 +130,8 @@ ament_target_dependencies(bb_pcl_proc_node
   pcl_cstm_msg
   zed_msgs
   visualization_msgs
+  tf2
+  tf2_ros
 )
 
 # obstacle detection node 
@@ -144,6 +152,8 @@ ament_target_dependencies(obs_det_pcl_proc_node
   pcl_cstm_msg
   zed_msgs
   visualization_msgs
+  tf2
+  tf2_ros
 )
 
 install(TARGETS

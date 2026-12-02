@@ -24,6 +24,10 @@ obstacle_det_pcl_proc_node:
       ellipsoid_extended_radii: 1.7320508 # Memastikan ellipsoid cover semua voxel
     output_frame: odom
     map_frame: odom
+    cloud_sensor_frame: zed_camera_link # Either zed_camera_link atau livox_frame
+    perception_tf_parent_frame: base_link
+    perception_tf_child_frame: zed_perception_base_link
+    use_perception_tf: true
     ground_removal:
       method: 1 # 0 is PMF, 1 is RANSAC, -1 No Ground Removal
 
@@ -35,6 +39,10 @@ bb_pcl_proc_node:
     voxel_size: 0.3
     max_pcl_points: 500000
     callback_time: 500
+    use_perception_tf: true
+    detection_sensor_frame: zed_camera_link
+    perception_tf_parent_frame: base_link
+    perception_tf_child_frame: zed_perception_base_link
     object_label_target: 
       - "pohon"
       - "bunga"

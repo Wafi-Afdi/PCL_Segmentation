@@ -35,6 +35,7 @@
 #include "point-cloud-test/custom_types.h"
 #include "point-cloud-test/pcl_processor.h"
 #include "point-cloud-test/pcl_filter.h"
+#include "point-cloud-test/perception_tf.hpp"
 #include "point-cloud-test/global_cylinder_manager.hpp"
 #include "pcl_cstm_msg/msg/axis_aligned_elipsoid_array.hpp"
 
@@ -141,39 +142,62 @@ namespace point_cloud_test
             "max_pcl_odom_pair, max_history_clouds and callback_time must be positive and finite");
       }
 
-      rclcpp::SubscriptionOptions sub_opts;
-      sync_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
-      sub_opts.callback_group = sync_cb_group_;
+      const bool use_perception_tf = this->declare_parameter<bool>("use_perception_tf", true);
+      cloud_sensor_frame_ = this->declare_parameter<std::string>("cloud_sensor_frame", "");
 
-      cloud_sub_.subscribe(this, "/input_cloud",
-                          pcl_type == "sensor" ? rclcpp::QoS(10).best_effort().get_rmw_qos_profile() 
-                            : rclcpp::QoS(10).reliable().get_rmw_qos_profile(), 
-                          sub_opts);
-      zed_pose_sub_.subscribe(this, "/zed/zed_node/pose",
-                              rclcpp::QoS(10).best_effort().get_rmw_qos_profile(), sub_opts);
-
-      if (is_use_odom_pcl_pair)
+      auto cloud_qos = rclcpp::QoS(10);
+      if (pcl_type == "sensor")
       {
-        odom_sub_.subscribe(this, "/odom", 
-          odom_type == "sensor" ? rclcpp::QoS(10).best_effort().get_rmw_qos_profile() 
-                            : rclcpp::QoS(10).reliable().get_rmw_qos_profile(), 
-          sub_opts);
-        sync_PCL_Odometry_ = std::make_shared<SynchronizerPCLAndOdometry>(
-            SyncPolicyPCLAndOdometry(10), cloud_sub_, odom_sub_);
-        sync_PCL_Odometry_->registerCallback(&PclObstacleDetectionNode::sync_callback_odom_pcl, this);
-        RCLCPP_INFO(get_logger(), "SIM STATUS: %d, running sync odom and pcl", is_sim);
+        cloud_qos.best_effort();
+      }
+
+      if (use_perception_tf)
+      {
+        if (output_frame_.empty())
+        {
+          throw std::invalid_argument("output_frame must be set in perception TF mode");
+        }
+        perception_tf_ = std::make_unique<PerceptionTf>(*this);
+        tf_cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+            "/input_cloud", cloud_qos,
+            [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {
+              std::lock_guard<std::mutex> lock(swap_mutex_);
+              enqueue_cloud(PendingCloud{std::move(cloud), nullptr});
+            });
       }
       else
       {
-        ekf_pose_sub_.subscribe(this, "/ekf_pose", 
-          pose_type == "sensor" ? rclcpp::QoS(10).best_effort().get_rmw_qos_profile() 
-            : rclcpp::QoS(10).reliable().get_rmw_qos_profile(), 
-          sub_opts);
-        sync_PCL_PoseStamped_ = std::make_shared<SynchronizerPCLAndPoseStamped>(
-            SyncPolicyPCLAndPoseStamped(10), cloud_sub_, ekf_pose_sub_);
-        sync_PCL_PoseStamped_->setMaxIntervalDuration(rclcpp::Duration::from_seconds(0.5));
-        sync_PCL_PoseStamped_->registerCallback(&PclObstacleDetectionNode::sync_callback_pose_pcl, this);
-        RCLCPP_INFO(get_logger(), "SIM STATUS: %d, running sync ekf, and pcl", is_sim);
+        rclcpp::SubscriptionOptions sub_opts;
+        sync_cb_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+        sub_opts.callback_group = sync_cb_group_;
+
+        cloud_sub_.subscribe(this, "/input_cloud", cloud_qos.get_rmw_qos_profile(), sub_opts);
+        zed_pose_sub_.subscribe(this, "/zed/zed_node/pose",
+                                rclcpp::QoS(10).best_effort().get_rmw_qos_profile(), sub_opts);
+
+        if (is_use_odom_pcl_pair)
+        {
+          odom_sub_.subscribe(this, "/odom",
+            odom_type == "sensor" ? rclcpp::QoS(10).best_effort().get_rmw_qos_profile()
+                              : rclcpp::QoS(10).reliable().get_rmw_qos_profile(),
+            sub_opts);
+          sync_PCL_Odometry_ = std::make_shared<SynchronizerPCLAndOdometry>(
+              SyncPolicyPCLAndOdometry(10), cloud_sub_, odom_sub_);
+          sync_PCL_Odometry_->registerCallback(&PclObstacleDetectionNode::sync_callback_odom_pcl, this);
+          RCLCPP_INFO(get_logger(), "SIM STATUS: %d, running sync odom and pcl", is_sim);
+        }
+        else
+        {
+          ekf_pose_sub_.subscribe(this, "/ekf_pose",
+            pose_type == "sensor" ? rclcpp::QoS(10).best_effort().get_rmw_qos_profile()
+              : rclcpp::QoS(10).reliable().get_rmw_qos_profile(),
+            sub_opts);
+          sync_PCL_PoseStamped_ = std::make_shared<SynchronizerPCLAndPoseStamped>(
+              SyncPolicyPCLAndPoseStamped(10), cloud_sub_, ekf_pose_sub_);
+          sync_PCL_PoseStamped_->setMaxIntervalDuration(rclcpp::Duration::from_seconds(0.5));
+          sync_PCL_PoseStamped_->registerCallback(&PclObstacleDetectionNode::sync_callback_pose_pcl, this);
+          RCLCPP_INFO(get_logger(), "SIM STATUS: %d, running sync ekf, and pcl", is_sim);
+        }
       }
 
       ellipsoids_pub_ = create_publisher<pcl_cstm_msg::msg::AxisAlignedElipsoidArray>(
@@ -201,6 +225,7 @@ namespace point_cloud_test
       sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud;
       geometry_msgs::msg::PoseStamped::ConstSharedPtr pose;
       float height_difference = 0.0f;
+      bool retried_tf = false;
     };
 
     struct CachedCloud
@@ -253,6 +278,16 @@ namespace point_cloud_test
 
       if (!global_cylinders)
       {
+        return;
+      }
+
+      // BB cylinders already arrive in the planner frame. Reusing their
+      // coordinates under another frame ID would displace them.
+      if (perception_tf_ && global_cylinders->header.frame_id != output_frame_)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+            "Cylinder frame '%s' does not match output_frame '%s'",
+            global_cylinders->header.frame_id.c_str(), output_frame_.c_str());
         return;
       }
 
@@ -356,7 +391,8 @@ namespace point_cloud_test
           std::max<std::size_t>(1, static_cast<std::size_t>(max_pcl_points) / batch_size);
       auto time_filter_start = std::chrono::high_resolution_clock::now();
 
-      // Filter and transform NEW scans once; retain their world-frame points.
+      std::vector<PendingCloud> deferred;
+      // Filter and transform new scans once, then retain their world-frame points.
       for (const auto &pair : *to_process)
       {
         const rclcpp::Time stamp(pair.cloud->header.stamp, current_time.get_clock_type());
@@ -365,6 +401,51 @@ namespace point_cloud_test
         {
           continue;
         }
+        Eigen::Matrix3f R;
+        Eigen::Vector3f t;
+
+        if (perception_tf_)
+        {
+          const auto world_from_sensor = perception_tf_->lookup_sensor_pose(
+              output_frame_, pair.cloud->header, cloud_sensor_frame_);
+          if (!world_from_sensor)
+          {
+            // TF for the newest scan may arrive after this timer tick.
+            if (!pair.retried_tf)
+            {
+              deferred.push_back(pair);
+              deferred.back().retried_tf = true;
+            }
+            continue;
+          }
+          R = world_from_sensor->linear().cast<float>();
+          t = world_from_sensor->translation().cast<float>();
+        }
+        else
+        {
+          const auto &pos = pair.pose->pose.position;
+          const auto &q = pair.pose->pose.orientation;
+          Eigen::Quaternionf rotation(q.w, q.x, q.y, q.z);
+          if (!rotation.coeffs().allFinite() || rotation.squaredNorm() < 1e-12f ||
+              !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) ||
+              !std::isfinite(pair.height_difference))
+          {
+            continue;
+          }
+          R = rotation.normalized().toRotationMatrix();
+          t = Eigen::Vector3f(pos.x, pos.y, pos.z);
+
+          // Preserve the existing convention conversions in pose-pair mode.
+          if (is_sim && !is_lidar)
+          {
+            R = (R * R_optical_to_robot_sim_).eval();
+          }
+          if (!is_sim && !is_lidar)
+          {
+            t.z() -= pair.height_difference;
+          }
+        }
+
         pcl::PointCloud<pcl::PointXYZ>::Ptr world_cloud(new pcl::PointCloud<pcl::PointXYZ>);
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_raw(new pcl::PointCloud<pcl::PointXYZ>);
         pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_NoNaN(new pcl::PointCloud<pcl::PointXYZ>);
@@ -417,19 +498,6 @@ namespace point_cloud_test
           sor.filter(*filtered);
         }
 
-        const auto &pos = pair.pose->pose.position;
-        const auto &q = pair.pose->pose.orientation;
-        Eigen::Quaternionf rotation(q.w, q.x, q.y, q.z);
-        if (!rotation.coeffs().allFinite() || rotation.squaredNorm() < 1e-12f ||
-            !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) ||
-            !std::isfinite(pair.height_difference))
-        {
-          continue;
-        }
-        rotation.normalize();
-        Eigen::Matrix3f R = rotation.toRotationMatrix();
-        Eigen::Vector3f t(pos.x, pos.y, pos.z);
-
         for (const auto &pt : filtered->points)
         {
           if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
@@ -437,45 +505,19 @@ namespace point_cloud_test
             continue;
           }
 
-          Eigen::Vector3f optical_pt_(pt.x, pt.y, pt.z);
-          float dist_norm = optical_pt_.norm();
-          if (dist_norm > lidar_dist_max || dist_norm < lidar_dist_thresh)
+          const Eigen::Vector3f sensor_point(pt.x, pt.y, pt.z);
+          const float range = sensor_point.norm();
+          if (range > lidar_dist_max || range < lidar_dist_thresh)
           {
             continue;
           }
-          
-          Eigen::Vector3f global_pt, robot_pt;
-          pcl::PointXYZ p;
-          if (is_sim && !is_lidar) {
-            // sim pakai kamera
-            robot_pt = R_optical_to_robot_sim_ * optical_pt_;
-            global_pt = R * robot_pt + t;
-            p.x = global_pt.x();
-            p.y = global_pt.y();
-            p.z = global_pt.z(); // align to z-axis of sim world space
-          } else if (is_sim && is_lidar) {
-            // sim pakai lidar
-            robot_pt = optical_pt_;
-            global_pt = R * robot_pt + t;
-            p.x = global_pt.x();
-            p.y = global_pt.y();
-            p.z = global_pt.z(); // align to z-axis of sim world space
-          } else if (is_lidar) {
-            // real pakai lidar
-            robot_pt = optical_pt_;
-            global_pt = R * robot_pt + t;
-            p.x = global_pt.x();
-            p.y = global_pt.y();
-            p.z = global_pt.z(); // align to z-axis of sim world space
-          } else {
-            // kondisi real pakai zed
-            robot_pt = optical_pt_;
-            global_pt = R * robot_pt + t;
-            p.x = global_pt.x();
-            p.y = global_pt.y();
-            p.z = global_pt.z() - pair.height_difference; // align to z-axis of ekf world space
-          }
-          world_cloud->push_back(p);
+
+          const Eigen::Vector3f world_point = R * sensor_point + t;
+          pcl::PointXYZ point;
+          point.x = world_point.x();
+          point.y = world_point.y();
+          point.z = world_point.z();
+          world_cloud->push_back(point);
         }
         if (!world_cloud->empty())
         {
@@ -492,7 +534,15 @@ namespace point_cloud_test
           }
         }
       }
-      // Release raw scans immediately; history owns only filtered world-frame points.
+      // Retry older scans only if they fit alongside newly queued measurements.
+      if (!deferred.empty())
+      {
+        std::lock_guard<std::mutex> lock(swap_mutex_);
+        const auto available = static_cast<std::size_t>(max_odom_pcl_pair) - write_buffer_->size();
+        const auto retry_count = std::min(available, deferred.size());
+        write_buffer_->insert(
+            write_buffer_->begin(), deferred.end() - retry_count, deferred.end());
+      }
       to_process->clear();
 
       pcl::PointCloud<pcl::PointXYZ>::Ptr merged_cloud(new pcl::PointCloud<pcl::PointXYZ>);
@@ -615,7 +665,7 @@ namespace point_cloud_test
 
       visualization_msgs::msg::Marker clear_marker;
       clear_marker.header.stamp = current_time;
-      clear_marker.header.frame_id = map_frame_;
+      clear_marker.header.frame_id = perception_tf_ ? output_frame_ : map_frame_;
       clear_marker.action = visualization_msgs::msg::Marker::DELETEALL;
       marker_array_msg.markers.push_back(clear_marker);
 
@@ -626,7 +676,7 @@ namespace point_cloud_test
 
         visualization_msgs::msg::Marker marker;
         marker.header.stamp = current_time;
-        marker.header.frame_id = map_frame_;
+        marker.header.frame_id = clear_marker.header.frame_id;
         marker.ns = "pcl_obstacle_ellipsoids";
         marker.id = static_cast<int>(index);
         marker.type = visualization_msgs::msg::Marker::SPHERE;
@@ -678,6 +728,10 @@ namespace point_cloud_test
           time_filter_ms);
       }
     }
+
+    std::unique_ptr<PerceptionTf> perception_tf_;
+    std::string cloud_sensor_frame_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr tf_cloud_sub_;
 
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> cloud_sub_;
     message_filters::Subscriber<geometry_msgs::msg::PoseStamped> ekf_pose_sub_;

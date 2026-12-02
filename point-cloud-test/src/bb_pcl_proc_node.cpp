@@ -29,6 +29,7 @@
 #include "pcl_cstm_msg/msg/tracked_cylinder_array.hpp"
 #include "point-cloud-test/pcl_processor.h"
 #include "point-cloud-test/pcl_filter.h"
+#include "point-cloud-test/perception_tf.hpp"
 #include "point-cloud-test/global_cylinder_manager.hpp"
 #include "point-cloud-test/custom_types.h"
 
@@ -91,27 +92,42 @@ namespace point_cloud_test
 
       object_label_target = this->get_parameter("object_label_target").as_string_array();
 
-      rclcpp::SubscriptionOptions sub_opts;
-      rclcpp::CallbackGroup::SharedPtr sync_cb_group = create_callback_group(
-          rclcpp::CallbackGroupType::Reentrant);
-      sub_opts.callback_group = sync_cb_group;
+      const bool use_perception_tf = this->declare_parameter<bool>("use_perception_tf", true);
+      detection_sensor_frame_ = this->declare_parameter<std::string>("detection_sensor_frame", "");
 
-      cloud_sub_.subscribe(this, "/input_cloud",
-                            rclcpp::QoS(10).reliable().get_rmw_qos_profile(), sub_opts);
       sub_object_det_ = this->create_subscription<zed_msgs::msg::ObjectsStamped>(
-      "/zed/zed_node/obj_det/objects", 10, std::bind(&BB_PCL_Proc_Node::callback_obj_det, this, std::placeholders::_1));
+          "/zed/zed_node/obj_det/objects", 10,
+          std::bind(&BB_PCL_Proc_Node::callback_obj_det, this, std::placeholders::_1));
 
+      if (use_perception_tf)
+      {
+        if (map_frame_.empty())
+        {
+          throw std::invalid_argument("map_frame must be set in perception TF mode");
+        }
+        perception_tf_ = std::make_unique<PerceptionTf>(*this);
+      }
+      else
+      {
+        rclcpp::SubscriptionOptions sub_opts;
+        sync_cb_group_ = create_callback_group(
+            rclcpp::CallbackGroupType::Reentrant);
+        sub_opts.callback_group = sync_cb_group_;
 
-      if (is_use_odom_pcl_pair) {
-        odom_sub_.subscribe(this, "/odom", rclcpp::QoS(10).reliable().get_rmw_qos_profile(), sub_opts);
-        sync_PCL_Odometry_ = std::make_shared<SynchronizerPCLAndOdometry>(
-            SyncPolicyPCLAndOdometry(10), cloud_sub_, odom_sub_);
-        sync_PCL_Odometry_->registerCallback(&BB_PCL_Proc_Node::sync_callback_odom_pcl, this);
-      } else {
-        pose_sub_.subscribe(this, "/pose", rclcpp::QoS(10).reliable().get_rmw_qos_profile(), sub_opts);
-        sync_PCL_PoseStamped_ = std::make_shared<SynchronizerPCLAndPoseStamped>(
-            SyncPolicyPCLAndPoseStamped(10), cloud_sub_, pose_sub_);
-        sync_PCL_PoseStamped_->registerCallback(&BB_PCL_Proc_Node::sync_callback_pose_pcl, this);
+        cloud_sub_.subscribe(this, "/input_cloud",
+                              rclcpp::QoS(10).reliable().get_rmw_qos_profile(), sub_opts);
+
+        if (is_use_odom_pcl_pair) {
+          odom_sub_.subscribe(this, "/odom", rclcpp::QoS(10).reliable().get_rmw_qos_profile(), sub_opts);
+          sync_PCL_Odometry_ = std::make_shared<SynchronizerPCLAndOdometry>(
+              SyncPolicyPCLAndOdometry(10), cloud_sub_, odom_sub_);
+          sync_PCL_Odometry_->registerCallback(&BB_PCL_Proc_Node::sync_callback_odom_pcl, this);
+        } else {
+          pose_sub_.subscribe(this, "/pose", rclcpp::QoS(10).reliable().get_rmw_qos_profile(), sub_opts);
+          sync_PCL_PoseStamped_ = std::make_shared<SynchronizerPCLAndPoseStamped>(
+              SyncPolicyPCLAndPoseStamped(10), cloud_sub_, pose_sub_);
+          sync_PCL_PoseStamped_->registerCallback(&BB_PCL_Proc_Node::sync_callback_pose_pcl, this);
+        }
       }
 
       cylinder_pub_ = create_publisher<pcl_cstm_msg::msg::VCylindersFit>(
@@ -224,7 +240,7 @@ namespace point_cloud_test
 
     void callback_obj_det(const zed_msgs::msg::ObjectsStamped::ConstSharedPtr &obj_det_msg) {
       std::lock_guard<std::mutex> lock(obj_det_mutex_);
-      latest_object_det_ = std::make_shared<zed_msgs::msg::ObjectsStamped>(*obj_det_msg);
+      latest_object_det_ = obj_det_msg;
     }
 
     void sync_callback_pose_pcl(
@@ -248,39 +264,82 @@ namespace point_cloud_test
 
     void timer_callback()
     {
-      auto timer_cb_start = std::chrono::high_resolution_clock::now();
-      std::shared_ptr<std::vector<CloudPosePair>> to_process;
+      geometry_msgs::msg::PoseStamped sensor_pose;
+      if (!perception_tf_)
       {
         std::lock_guard<std::mutex> lock(swap_mutex_);
         std::swap(write_buffer_, process_buffer_);
-        to_process = process_buffer_;
+        if (process_buffer_->empty())
+        {
+          return;
+        }
+        sensor_pose = *process_buffer_->back().pose;
+        process_buffer_->clear();
       }
 
-      if (to_process->empty())
+      zed_msgs::msg::ObjectsStamped::ConstSharedPtr detections;
+      {
+        std::lock_guard<std::mutex> lock(obj_det_mutex_);
+        detections = latest_object_det_;
+      }
+      if (!detections)
       {
         return;
       }
 
-      if (!latest_object_det_->objects.empty())
+      rclcpp::Time result_stamp = now();
+      if (perception_tf_)
+      {
+        if (detections == last_processed_detection_ || detections->objects.empty())
+        {
+          return;
+        }
+
+        // Look up the pose for the detection itself. A newer cloud may have
+        // been captured after the vehicle has already moved or turned.
+        const auto world_from_sensor = perception_tf_->lookup_sensor_pose(
+            map_frame_, detections->header, detection_sensor_frame_);
+        if (!world_from_sensor)
+        {
+          // Leave this detection pending while TF catches up.
+          return;
+        }
+
+        result_stamp = rclcpp::Time(detections->header.stamp, get_clock()->get_clock_type());
+        sensor_pose.header.stamp = result_stamp;
+        sensor_pose.header.frame_id = map_frame_;
+        const auto &position = world_from_sensor->translation();
+        const Eigen::Quaterniond orientation(world_from_sensor->linear());
+        sensor_pose.pose.position.x = position.x();
+        sensor_pose.pose.position.y = position.y();
+        sensor_pose.pose.position.z = position.z();
+        sensor_pose.pose.orientation.x = orientation.x();
+        sensor_pose.pose.orientation.y = orientation.y();
+        sensor_pose.pose.orientation.z = orientation.z();
+        sensor_pose.pose.orientation.w = orientation.w();
+        last_processed_detection_ = detections;
+      }
+
+      if (!detections->objects.empty())
       {
 
         std::vector<CylinderParams> params_vec;
-        params_vec.reserve(latest_object_det_->objects.size());
+        params_vec.reserve(detections->objects.size());
 
         int is_valid = 0;
         int is_point = 0;
         auto time_fit_start = std::chrono::high_resolution_clock::now();
-        for (const auto &obj : latest_object_det_->objects)
+        for (const auto &obj : detections->objects)
         {
           if (std::find(object_label_target.begin(), object_label_target.end(), obj.label) == object_label_target.end()) {
             continue;
           }
-          auto params = fitCylinderZAxis(obj, *to_process->back().pose);
+          auto params = fitCylinderZAxis(obj, sensor_pose);
           params.type = obj.label;
           params_vec.push_back(params);
 
           pcl_cstm_msg::msg::CylinderFit cyl_msg;
-          cyl_msg.header.stamp = now();
+          cyl_msg.header.stamp = result_stamp;
           cyl_msg.header.frame_id = map_frame_;
           cyl_msg.radius = params.radius;
           cyl_msg.height = params.height;
@@ -334,7 +393,7 @@ namespace point_cloud_test
         RCLCPP_INFO(get_logger(), "Total Manager: %lf ms", time_manager_ms);
 
         pcl_cstm_msg::msg::TrackedCylinderArray tracked_msg;
-        tracked_msg.header.stamp = now();
+        tracked_msg.header.stamp = result_stamp;
         tracked_msg.header.frame_id = map_frame_;
 
         for (const auto &t : tracked)
@@ -343,7 +402,7 @@ namespace point_cloud_test
           tc_msg.id = t.id;
           tc_msg.seen_count = t.seen_count;
           tc_msg.missed_count = t.missed_count;
-          tc_msg.cylinder.header.stamp = now();
+          tc_msg.cylinder.header.stamp = result_stamp;
           tc_msg.cylinder.header.frame_id = map_frame_;
           tc_msg.cylinder.radius = t.radius;
           tc_msg.cylinder.height = t.height;
@@ -374,19 +433,14 @@ namespace point_cloud_test
 
         global_cylinder_pub_->publish(tracked_msg);
           
-        publish_cylinder_markers(tracked, now());
+        publish_cylinder_markers(tracked, result_stamp);
       }
 
-
-      to_process->clear();
-      auto timer_cb_end = std::chrono::high_resolution_clock::now();
-
-      double timer_cb_ms =
-          std::chrono::duration_cast<std::chrono::microseconds>(timer_cb_end - timer_cb_start)
-              .count() /
-          1000.0;
-      // RCLCPP_INFO(get_logger(), "Total Times: %lf ms", timer_cb_ms);
     }
+
+    std::unique_ptr<PerceptionTf> perception_tf_;
+    std::string detection_sensor_frame_;
+    rclcpp::CallbackGroup::SharedPtr sync_cb_group_;
 
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> cloud_sub_;
     message_filters::Subscriber<geometry_msgs::msg::PoseStamped> pose_sub_;
@@ -410,7 +464,9 @@ namespace point_cloud_test
 
     std::mutex obj_det_mutex_;
     rclcpp::Subscription<zed_msgs::msg::ObjectsStamped>::SharedPtr sub_object_det_;
-    zed_msgs::msg::ObjectsStamped::SharedPtr latest_object_det_; 
+    zed_msgs::msg::ObjectsStamped::ConstSharedPtr latest_object_det_;
+    // Only the timer accesses this pointer. Process each detection at most once.
+    zed_msgs::msg::ObjectsStamped::ConstSharedPtr last_processed_detection_;
 
     std::shared_ptr<std::vector<CloudPosePair>> write_buffer_{
         std::make_shared<std::vector<CloudPosePair>>()};
